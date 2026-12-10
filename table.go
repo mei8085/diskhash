@@ -21,6 +21,12 @@ const (
 	hashLen          = 4
 )
 
+// ErrNoMatch is returned by Update when the key is not found, or when none of
+// the slots that match the key hash still point to the migration source.
+// In both cases Update changes nothing: no slot is inserted, and the number
+// of keys stays the same.
+var ErrNoMatch = errors.New("no matching slot to update")
+
 // MatchKeyFunc is used to determine whether the key of the slot matches the stored key.
 // And you must supply the function to the Put/Get/Delete methods.
 //
@@ -233,6 +239,82 @@ func (t *Table) Put(key, value []byte, matchKey MatchKeyFunc) error {
 		}
 	}
 	return nil
+}
+
+// Update conditionally overwrites the value of an existing slot, in place.
+//
+// It is designed for value-log (WAL) compaction: a background job migrates a
+// record from an old WAL position to a new one and must update the index slot
+// that points to the old position. Meanwhile the foreground may have rewritten
+// the same key and published a newer position. The migration must not be
+// allowed to overwrite that newer position with the stale one, nor may it
+// insert a brand-new slot (which would duplicate the key in the index).
+//
+// Therefore Update only accepts the new value when matchKey confirms that the
+// slot it is looking at still points to the migration source. The matchKey
+// callback is called for every slot whose key hash equals the key hash, and it
+// must do both:
+//   - resolve hash collisions (verify the slot belongs to this key), and
+//   - verify that the value currently stored in the slot is the old WAL
+//     position that the migration is moving away from.
+//
+// Returning true means "this slot is still mine, accept the new value";
+// returning false means "this slot is not mine / has already moved on, keep
+// scanning".
+//
+// Update never inserts a slot, never changes the number of keys, and never
+// triggers a bucket split. If no slot accepts the update (the key does not
+// exist, or every candidate already points at a newer position), it returns
+// ErrNoMatch and leaves the table untouched.
+func (t *Table) Update(key, value []byte, matchKey MatchKeyFunc) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	// the value length must be equal to the length specified in the options
+	if len(value) != int(t.meta.SlotValueLength) {
+		return errors.New("value length must be equal to the length specified in the options")
+	}
+
+	// get the bucket according to the key hash, and iterate the bucket and its
+	// overflow buckets exactly like Get, so distinct keys sharing the same hash
+	// remain independently locatable.
+	keyHash := getKeyHash(key)
+	bi := t.newBucketIterator(t.getKeyBucket(keyHash))
+	for {
+		b, err := bi.next()
+		if err == io.EOF {
+			// no slot accepted the update: either the key never existed, or the
+			// foreground already published a newer position for it.
+			return ErrNoMatch
+		}
+		if err != nil {
+			return err
+		}
+
+		for i, slot := range b.slots {
+			// the remaining slots in this bucket are all empty.
+			if slot.Hash == 0 {
+				break
+			}
+			// a different hash can never be this key, nor its migration source.
+			if slot.Hash != keyHash {
+				continue
+			}
+			match, err := matchKey(slot)
+			if err != nil {
+				return err
+			}
+			if !match {
+				continue
+			}
+
+			// the index still points at the migration source, so the new
+			// position is accepted. Overwrite the value in place: same slot,
+			// same hash, no extra slot and no change to the number of keys.
+			b.slots[i].Value = value
+			return b.write()
+		}
+	}
 }
 
 // find a free slot position to insert the new slot.

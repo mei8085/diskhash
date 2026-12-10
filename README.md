@@ -103,3 +103,31 @@ func main() {
 	}
 }
 ```
+
+## Conditional update for value-log compaction
+When diskhash indexes a WAL (the slot value is the WAL position of the record),
+a background compaction job migrates records to new positions and must update
+the index without racing the foreground writes:
+
+- if the index still points at the migration source, the new position is
+  accepted;
+- if the foreground has already published a newer position for the key, the
+  stale migration is rejected instead of overwriting it, and no extra slot is
+  inserted.
+
+Use `Update` with a `matchKey` callback that returns `true` only when the slot
+still holds the source position. `Update` overwrites the slot value in place,
+never inserts a slot, never changes the number of keys, and never triggers a
+bucket split. It returns `ErrNoMatch` (and changes nothing) when no slot
+accepts the update:
+
+```go
+// source is the old WAL position this migration is moving away from.
+err = table.Update(key, newPosition, func(slot diskhash.Slot) (bool, error) {
+    // resolve hash collisions, then check the slot is still at the source.
+    return bytes.Equal(slot.Value, source), nil
+})
+if errors.Is(err, diskhash.ErrNoMatch) {
+    // the key was deleted, or the foreground already moved it: skip.
+}
+```
