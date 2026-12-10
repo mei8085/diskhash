@@ -47,6 +47,13 @@ type Table struct {
 	meta         *tableMeta
 	mu           *sync.RWMutex // protect the table when multiple goroutines access it
 	options      Options
+
+	// generation is the monotonic check generation of the table state.
+	// It is guarded by mu and advanced once per successfully committed
+	// Put/Delete. A consistent position traversal pins the generation it
+	// starts in; later mutations advance this counter without affecting the
+	// pinned snapshot.
+	generation uint64
 }
 
 // tableMeta is the metadata of the hash table.
@@ -218,6 +225,11 @@ func (t *Table) Put(key, value []byte, matchKey MatchKeyFunc) error {
 	if err := sw.writeSlots(); err != nil {
 		return err
 	}
+	// The slot (and therefore a WAL reference) has been published, so the
+	// table enters a new check generation. This is done before the overwrite
+	// early return because updating an existing value also publishes a new
+	// position that a traversal started earlier must not observe.
+	t.generation++
 	// if the slot already exists, no need to update meta
 	// because the number of keys has not changed
 	if sw.overwrite {
@@ -364,6 +376,8 @@ func (t *Table) Delete(key []byte, matchKey MatchKeyFunc) error {
 				return err
 			}
 			t.meta.NumKeys--
+			// A slot (WAL reference) was removed, so publish a new generation.
+			t.generation++
 			return nil
 		}
 	}

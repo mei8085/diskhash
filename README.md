@@ -103,3 +103,69 @@ func main() {
 	}
 }
 ```
+
+## Traversing all WAL references (storage checker)
+
+`Put/Get/Delete` only address a slot by a known key. A storage checker that
+needs *all* WAL positions referenced by the index — for example to find
+entries still pointing at old log segments — can use the read-only consistent
+traversal instead of supplying a key list:
+
+```go
+// Start a check. The iterator is pinned to the table generation at this
+// moment: every valid slot is visited exactly once, including slots in
+// overflow buckets.
+it := table.NewPositionIterator()
+defer it.Close() // release the snapshot early if the check is abandoned
+
+for {
+	pos, err := it.Next()
+	if err == io.EOF {
+		break
+	}
+	if err != nil {
+		panic(err)
+	}
+	// pos.Value is the fixed-size WAL reference (an independent copy);
+	// pos.Hash is the key hash; pos.BucketOffset/pos.SlotIndex locate the
+	// slot on disk and pos.Overflow says which file holds its bucket.
+	checkWALPosition(pos.Value)
+}
+```
+
+Consistency and concurrency guarantees:
+
+- The snapshot of the whole bucket graph is acquired atomically at check start
+  under the table's read lock, so foreground `Put`/`Delete` and bucket
+  splits cannot interleave with the snapshot.
+- The iterator is pinned to one **check generation**. Updates and splits that
+  happen while the checker is running advance the table's current generation
+  (see `table.Generation()` and `it.Generation()`) but never change the
+  positions this iterator yields — positions published after the check start
+  are not mixed in.
+- Consuming the iterator (and user callbacks such as per-position WAL checks)
+  runs against the private snapshot without holding the table lock, so other
+  reads and writes are not blocked for the duration of the check.
+- `Close` (or draining to `io.EOF`) releases the snapshot; early termination
+  frees resources immediately.
+
+Convenience forms are also available:
+
+```go
+// callback style, early stop by returning false
+_ = table.IteratePositions(func(p diskhash.Position) bool {
+	return checkWALPosition(p.Value) // return false to stop
+})
+
+// raw values only
+_ = table.ScanPositions(func(value []byte) bool { return true })
+
+// slot-level traversal (diskhash.Slot)
+_ = table.IterateSlots(func(s diskhash.Slot) (bool, error) {
+	return true, nil // true = continue
+})
+
+// collect the whole generation as a slice
+positions, err := table.Positions()
+```
+
