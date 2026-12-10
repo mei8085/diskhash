@@ -59,3 +59,17 @@ func (of *OSFile) Sync() error {
 func (of *OSFile) Close() error {
 	return of.fd.Close()
 }
+
+// SyncDir opens a directory and flushes its metadata to disk.
+// It is required to make a newly created file or an atomic rename
+// (Rename) survive a power loss, not just the file's own data.
+func SyncDir(name string) error {
+	dir, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = dir.Close()
+	}()
+	return dir.Sync()
+}

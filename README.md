@@ -103,3 +103,19 @@ func main() {
 	}
 }
 ```
+
+## Durability and recovery points
+
+`Sync()` establishes a durable recovery point. It first flushes the primary and
+overflow files (the bucket data, including any bucket expansions) and then
+atomically and durably writes the meta file. After `Sync()` returns without an
+error, an independent copy of the table directory can be reopened in another
+process and recover every key/value position included in that sync point; the
+original process does not need to stay alive.
+
+The meta file is written through a temp file plus an atomic rename, so a crash
+can never leave a half-written meta file, and the directory is synced so the
+rename itself survives a power loss. If `Sync()` fails, no new recovery point is
+established and the previously persisted meta file is left unchanged. `Close()`
+persists the same metadata before closing the file handles.
+

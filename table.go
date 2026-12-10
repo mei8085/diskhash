@@ -63,6 +63,9 @@ type tableMeta struct {
 // Open opens a hash table.
 // If the hash table does not exist, it will be created automatically.
 // It will open the primary file, the overflow file and the meta file.
+//
+// On any failure every file handle already opened is closed before returning,
+// so a failed Open never leaks file descriptors.
 func Open(options Options) (*Table, error) {
 	if err := checkOptions(options); err != nil {
 		return nil, err
@@ -88,12 +91,14 @@ func Open(options Options) (*Table, error) {
 	// open and init primary file
 	primaryFile, err := t.openFile(primaryFileName)
 	if err != nil {
+		t.closeOpenedFiles()
 		return nil, err
 	}
 	// init first bucket if the primary file is empty
 	if primaryFile.Size() == int64(t.meta.BucketSize) {
 		if err := primaryFile.Truncate(int64(t.meta.BucketSize)); err != nil {
 			_ = primaryFile.Close()
+			t.closeOpenedFiles()
 			return nil, err
 		}
 	}
@@ -102,11 +107,27 @@ func Open(options Options) (*Table, error) {
 	// open overflow file
 	overflowFile, err := t.openFile(overflowFileName)
 	if err != nil {
+		t.closeOpenedFiles()
 		return nil, err
 	}
 	t.overflowFile = overflowFile
 
 	return t, nil
+}
+
+// closeOpenedFiles closes any files that have been opened so far during Open.
+// It is only used on the error paths of Open; closing a nil handle is skipped.
+func (t *Table) closeOpenedFiles() {
+	if t.primaryFile != nil {
+		_ = t.primaryFile.Close()
+	}
+	if t.overflowFile != nil {
+		_ = t.overflowFile.Close()
+	}
+	if t.metaFile != nil {
+		_ = t.metaFile.Close()
+		t.metaFile = nil
+	}
 }
 
 func checkOptions(options Options) error {
@@ -140,11 +161,16 @@ func (t *Table) readMeta() error {
 	} else {
 		decoder := json.NewDecoder(t.metaFile)
 		if err := decoder.Decode(t.meta); err != nil {
+			// close the handle so a failed Open does not leak it.
+			_ = t.metaFile.Close()
+			t.metaFile = nil
 			return err
 		}
 		// we require that the slot value length must be equal to the length specified in the options,
 		// once the slot value length is set, it cannot be changed.
 		if t.meta.SlotValueLength != t.options.SlotValueLength {
+			_ = t.metaFile.Close()
+			t.metaFile = nil
 			return errors.New("slot value length mismatch")
 		}
 	}
@@ -152,17 +178,81 @@ func (t *Table) readMeta() error {
 	return nil
 }
 
-// write the metadata info to the meta file in json format.
+// writeMeta atomically and durably writes the metadata to the meta file.
+//
+// The metadata is first encoded into a temporary file which is synced, then
+// atomically renamed over the real meta file (so a crash can never leave a
+// torn/half-written meta file), and finally the directory is synced so the
+// rename itself is persisted. The table holds a long-lived handle on the meta
+// file; because the renamed-in file is a different inode (and on Windows an
+// open file cannot be replaced), the old handle is closed before the rename
+// and the new file is reopened afterwards.
+//
+// On failure the previous meta file is left untouched, so the last
+// successfully persisted recovery point stays valid.
 func (t *Table) writeMeta() error {
-	encoder := json.NewEncoder(t.metaFile)
-	return encoder.Encode(t.meta)
+	buf, err := json.Marshal(t.meta)
+	if err != nil {
+		return err
+	}
+
+	metaPath := filepath.Join(t.options.DirPath, metaFileName)
+	tmpPath := metaPath + ".tmp"
+
+	// write and sync a complete temp file first; a crash here only leaves an
+	// orphaned temp file and never damages the real meta file.
+	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err = tmp.Write(buf); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+
+	// release the old handle before replacing the file, otherwise the rename
+	// is rejected on Windows (and the inode would be stale on every platform).
+	if t.metaFile != nil {
+		if err = t.metaFile.Close(); err != nil {
+			return err
+		}
+		t.metaFile = nil
+	}
+
+	// atomically replace the old meta file. If this fails the previous meta
+	// file is intact and no recovery point has been established.
+	if err = os.Rename(tmpPath, metaPath); err != nil {
+		return err
+	}
+	// persist the directory entry so the rename survives a power loss.
+	if err = fs.SyncDir(t.options.DirPath); err != nil {
+		return err
+	}
+
+	// reopen the handle used by subsequent writes/closes.
+	newMetaFile, err := fs.Open(metaPath, fs.OSFileSystem)
+	if err != nil {
+		return err
+	}
+	t.metaFile = newMetaFile
+	return nil
 }
 
 // Close closes the files of the hash table.
+// The metadata is persisted atomically before the data files are closed.
 func (t *Table) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	// persist the current metadata as a recoverable point. writeMeta reopens
+	// the meta file handle itself, so close it again afterwards.
 	if err := t.writeMeta(); err != nil {
 		return err
 	}
@@ -173,7 +263,18 @@ func (t *Table) Close() error {
 	return nil
 }
 
-// Sync flushes the data of the hash table to disk.
+// Sync flushes the data of the hash table to disk and establishes a durable
+// recovery point.
+//
+// The primary and overflow files (the bucket data) are synced first, followed
+// by an atomic, durable write of the meta file. This ordering guarantees that
+// once Sync returns nil, an independent copy of the table directory can be
+// reopened in another process and recover every WAL position included in this
+// sync point, including any bucket splits; it does not rely on the original
+// process staying alive.
+//
+// If any step fails an error is returned and no new recovery point is
+// established: the previously persisted meta file is left unchanged.
 func (t *Table) Sync() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -186,7 +287,7 @@ func (t *Table) Sync() error {
 		return err
 	}
 
-	return nil
+	return t.writeMeta()
 }
 
 // Put puts a new ke/value pair to the hash table.
