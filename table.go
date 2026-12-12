@@ -3,6 +3,7 @@ package diskhash
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -47,6 +48,7 @@ type Table struct {
 	meta         *tableMeta
 	mu           *sync.RWMutex // protect the table when multiple goroutines access it
 	options      Options
+	recovery     RecoveryInfo // corruption detected and repaired while opening
 }
 
 // tableMeta is the metadata of the hash table.
@@ -90,9 +92,13 @@ func Open(options Options) (*Table, error) {
 	if err != nil {
 		return nil, err
 	}
-	// init first bucket if the primary file is empty
-	if primaryFile.Size() == int64(t.meta.BucketSize) {
-		if err := primaryFile.Truncate(int64(t.meta.BucketSize)); err != nil {
+	// The first BucketSize region is an unused dummy header, and bucket0
+	// lives at offset BucketSize, so the primary file must contain at least
+	// two bucket sizes. openFile only initializes the dummy region for a
+	// brand-new file; make sure bucket0's zero-filled region exists as well
+	// so the first bucket read succeeds.
+	if primaryFile.Size() < int64(2*t.meta.BucketSize) {
+		if err := primaryFile.Truncate(int64(2 * t.meta.BucketSize)); err != nil {
 			_ = primaryFile.Close()
 			return nil, err
 		}
@@ -102,11 +108,32 @@ func Open(options Options) (*Table, error) {
 	// open overflow file
 	overflowFile, err := t.openFile(overflowFileName)
 	if err != nil {
+		_ = primaryFile.Close()
 		return nil, err
 	}
 	t.overflowFile = overflowFile
 
+	// Detect and repair damaged overflow chains (e.g. the overflow file tail
+	// was truncated). This reconciles chain links, the key count and the
+	// free-bucket list with the data that is actually readable, so later
+	// writes never keep failing on a stale dangling link.
+	if err := t.recoverOnOpen(); err != nil {
+		_ = overflowFile.Close()
+		_ = primaryFile.Close()
+		_ = t.metaFile.Close()
+		return nil, err
+	}
+
 	return t, nil
+}
+
+// RecoveryInfo returns a report of corruption detected and repaired while
+// opening the table. When no corruption was found, CorruptionDetected is
+// false and the returned statistics are zero.
+func (t *Table) RecoveryInfo() RecoveryInfo {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.recovery
 }
 
 func checkOptions(options Options) error {
@@ -153,9 +180,21 @@ func (t *Table) readMeta() error {
 }
 
 // write the metadata info to the meta file in json format.
+// The meta file was read with a json.Decoder during Open, which advances the
+// underlying file offset, so encode into a buffer and overwrite the file at
+// offset 0 before truncating any stale trailing bytes.
 func (t *Table) writeMeta() error {
-	encoder := json.NewEncoder(t.metaFile)
-	return encoder.Encode(t.meta)
+	data, err := json.Marshal(t.meta)
+	if err != nil {
+		return err
+	}
+	if _, err := t.metaFile.WriteAt(data, 0); err != nil {
+		return err
+	}
+	if err := t.metaFile.Truncate(int64(len(data))); err != nil {
+		return err
+	}
+	return nil
 }
 
 // Close closes the files of the hash table.
@@ -244,11 +283,14 @@ func (t *Table) getSlotWriter(keyHash uint32, matchKey MatchKeyFunc) (*slotWrite
 	// find the slot to insert.
 	for {
 		b, err := bi.next()
-		if err == io.EOF {
-			return nil, errors.New("failed to put new slot")
+		if errors.Is(err, io.EOF) {
+			// A clean end of chain is handled by the terminal-bucket check
+			// below; reaching EOF here means the chain did not yield a
+			// terminal bucket, which must not silently reject the write.
+			return nil, fmt.Errorf("failed to locate insertion slot for key hash %d: unexpected end of bucket chain", keyHash)
 		}
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("walk bucket chain for key hash %d: %w", keyHash, err)
 		}
 
 		sw.currentBucket = b
@@ -297,7 +339,7 @@ func (t *Table) Get(key []byte, matchKey MatchKeyFunc) error {
 	// find the slot to get.
 	for {
 		b, err := bi.next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {
@@ -336,7 +378,7 @@ func (t *Table) Delete(key []byte, matchKey MatchKeyFunc) error {
 	// find the slot to delete.
 	for {
 		b, err := bi.next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {
@@ -419,15 +461,16 @@ func (t *Table) split() error {
 		},
 	}
 
-	// create a new bucket
+	// create a new bucket appended at the current end of the primary file
+	newBucketOffset := t.primaryFile.Size()
 	newSlotWriter := &slotWriter{
 		currentBucket: &bucket{
 			file:       t.primaryFile,
-			offset:     t.primaryFile.Size(),
+			offset:     newBucketOffset,
 			bucketSize: t.meta.BucketSize,
 		},
 	}
-	if err := t.primaryFile.Truncate(int64(t.meta.BucketSize)); err != nil {
+	if err := t.primaryFile.Truncate(newBucketOffset + int64(t.meta.BucketSize)); err != nil {
 		return err
 	}
 
@@ -446,7 +489,7 @@ func (t *Table) split() error {
 	bi := t.newBucketIterator(splitBucketIndex)
 	for {
 		b, err := bi.next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
@@ -500,8 +543,7 @@ func (t *Table) createOverflowBucket() (*bucket, error) {
 		t.meta.FreeBuckets = t.meta.FreeBuckets[1:]
 	} else {
 		offset = t.overflowFile.Size()
-		err := t.overflowFile.Truncate(int64(t.meta.BucketSize))
-		if err != nil {
+		if err := t.overflowFile.Truncate(offset + int64(t.meta.BucketSize)); err != nil {
 			return nil, err
 		}
 	}

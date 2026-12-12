@@ -36,15 +36,23 @@ func (of *OSFile) Write(p []byte) (n int, err error) {
 }
 
 func (of *OSFile) WriteAt(b []byte, off int64) (n int, err error) {
-	return of.fd.WriteAt(b, off)
+	n, err = of.fd.WriteAt(b, off)
+	// Keep the cached size coherent with writes that extend the file
+	// (e.g. reusing a free bucket at a high offset).
+	if end := off + int64(n); end > of.size {
+		of.size = end
+	}
+	return n, err
 }
 
+// Truncate changes the size of the file to the given absolute size,
+// matching the semantics of os.File.Truncate.
 func (of *OSFile) Truncate(size int64) error {
-	err := of.fd.Truncate(of.size + size)
+	err := of.fd.Truncate(size)
 	if err != nil {
 		return err
 	}
-	of.size += size
+	of.size = size
 	return nil
 }
 

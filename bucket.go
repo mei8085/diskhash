@@ -2,10 +2,16 @@ package diskhash
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 
 	"github.com/rosedblabs/diskhash/fs"
 )
+
+// ErrCorruptedChain is returned when a bucket chain references a bucket that
+// is missing, truncated, unreadable, or links back into a cycle.
+var ErrCorruptedChain = errors.New("diskhash: corrupted bucket chain")
 
 // bucket is the basic unit of a file in diskhash.
 // each file contains 31 slots at most.
@@ -25,6 +31,12 @@ type bucketIterator struct {
 
 	slotValueLen uint32
 	bucketSize   uint32
+
+	// visited tracks overflow-file offsets already walked, so a corrupted
+	// nextOffset that forms a cycle can never make the walk loop forever.
+	// Primary and overflow offsets live in different files, so only
+	// overflow offsets are tracked here.
+	visited map[int64]struct{}
 }
 
 // Slot is the basic unit of a bucket.
@@ -52,6 +64,7 @@ func (t *Table) newBucketIterator(startBucket uint32) *bucketIterator {
 		offset:       t.bucketOffset(startBucket),
 		slotValueLen: t.options.SlotValueLength,
 		bucketSize:   t.meta.BucketSize,
+		visited:      make(map[int64]struct{}),
 	}
 }
 
@@ -62,7 +75,17 @@ func (bi *bucketIterator) next() (*bucket, error) {
 		return nil, io.EOF
 	}
 
-	// read the bucket and get all solts in it
+	// The first read is the primary bucket; every later read follows an
+	// overflow link in the overflow file. Guard overflow chains against
+	// cycles caused by corruption.
+	if bi.currentFile == bi.overflowFile {
+		if _, ok := bi.visited[bi.offset]; ok {
+			return nil, fmt.Errorf("%w: cycle at overflow offset %d", ErrCorruptedChain, bi.offset)
+		}
+		bi.visited[bi.offset] = struct{}{}
+	}
+
+	// read the bucket and get all slots in it
 	bucket, err := bi.readBucket()
 	if err != nil {
 		return nil, err
@@ -76,27 +99,46 @@ func (bi *bucketIterator) next() (*bucket, error) {
 
 // readBucket reads a bucket from the current file.
 func (bi *bucketIterator) readBucket() (*bucket, error) {
-	// read an entire bucket with all slots
-	bucketBuf := make([]byte, bi.bucketSize)
-	if _, err := bi.currentFile.ReadAt(bucketBuf, bi.offset); err != nil {
-		return nil, err
-	}
+	return readBucketAt(bi.currentFile, bi.offset, bi.bucketSize, bi.slotValueLen)
+}
 
-	b := &bucket{file: bi.currentFile, offset: bi.offset, bucketSize: bi.bucketSize}
+// readBucketAt reads one full bucket at offset from f and parses its slots.
+// A short or failed read means the linked bucket is missing or truncated and
+// is reported as ErrCorruptedChain rather than being mistaken for a clean
+// end of chain.
+func readBucketAt(f0 fs.File, offset int64, bucketSize, slotValueLen uint32) (*bucket, error) {
+	size := int(bucketSize)
+	bucketBuf := make([]byte, size)
+	n, err := f0.ReadAt(bucketBuf, offset)
+	if err != nil {
+		return nil, fmt.Errorf("%w: read bucket at offset %d: %v", ErrCorruptedChain, offset, err)
+	}
+	if n != size {
+		return nil, fmt.Errorf("%w: short read at offset %d: got %d bytes, want %d",
+			ErrCorruptedChain, offset, n, size)
+	}
+	return parseBucket(bucketBuf, f0, offset, bucketSize, slotValueLen), nil
+}
+
+// parseBucket parses the fixed-size slot layout and the trailing next-offset.
+func parseBucket(bucketBuf []byte, f0 fs.File, offset int64, bucketSize, slotValueLen uint32) *bucket {
+	b := &bucket{file: f0, offset: offset, bucketSize: bucketSize}
+	stride := hashLen + int(slotValueLen)
+
 	// parse and get slots in the bucket
 	for i := 0; i < slotsPerBucket; i++ {
-		_ = bucketBuf[hashLen+bi.slotValueLen]
-		b.slots[i].Hash = binary.LittleEndian.Uint32(bucketBuf[:hashLen])
+		base := i * stride
+		b.slots[i].Hash = binary.LittleEndian.Uint32(bucketBuf[base : base+hashLen])
 		if b.slots[i].Hash != 0 {
-			b.slots[i].Value = bucketBuf[hashLen : hashLen+bi.slotValueLen]
+			b.slots[i].Value = bucketBuf[base+hashLen : base+stride]
 		}
-		bucketBuf = bucketBuf[hashLen+bi.slotValueLen:]
 	}
 
 	// the last 8 bytes is the offset of next overflow bucket
-	b.nextOffset = int64(binary.LittleEndian.Uint64(bucketBuf[:nextOffLen]))
+	nextBase := slotsPerBucket * stride
+	b.nextOffset = int64(binary.LittleEndian.Uint64(bucketBuf[nextBase : nextBase+nextOffLen]))
 
-	return b, nil
+	return b
 }
 
 func (sw *slotWriter) insertSlot(sl Slot, t *Table) error {
@@ -130,15 +172,15 @@ func (sw *slotWriter) writeSlots() error {
 // write all slots in the bucket to the file.
 func (b *bucket) write() error {
 	buf := make([]byte, b.bucketSize)
-	// write all slots to the buffer
-	var index = 0
+	// Every slot occupies the same fixed stride (hash + fixed-size value).
+	slotSize := int(b.bucketSize-nextOffLen) / slotsPerBucket
+	// write all slots to the buffer at their canonical positions
 	for i := 0; i < slotsPerBucket; i++ {
 		slot := b.slots[i]
+		base := i * slotSize
 
-		binary.LittleEndian.PutUint32(buf[index:index+hashLen], slot.Hash)
-		copy(buf[index+hashLen:index+hashLen+len(slot.Value)], slot.Value)
-
-		index += hashLen + len(slot.Value)
+		binary.LittleEndian.PutUint32(buf[base:base+hashLen], slot.Hash)
+		copy(buf[base+hashLen:base+slotSize], slot.Value)
 	}
 
 	// write the offset of next overflow bucket
